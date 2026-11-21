@@ -195,12 +195,18 @@ async function parseConversation(messages, { cities, categories, baseUrl, model,
   if (Buffer.byteLength(requestBody, 'utf8') > 65536) throw new Error('Запрос превышает лимит API модели. Начните новый диалог.');
   const endpoint = `${(baseUrl || process.env.LLM_BASE_URL || '').replace(/\/$/, '')}/chat/completions`;
   if (!endpoint.startsWith('https://') && !/^http:\/\/(localhost|127\.0\.0\.1)(:\d+)?\//.test(endpoint)) throw new Error('LLM_BASE_URL должен использовать HTTPS; HTTP допустим только на localhost.');
-  const response = await fetch(endpoint, {
-    method: 'POST',
-    headers: { 'Authorization': `Bearer ${apiKey}`, 'Content-Type': 'application/json', 'User-Agent': userAgent || process.env.LLM_USER_AGENT || 'buyer-assistant/1.0' },
-    body: requestBody,
-    signal: AbortSignal.timeout(90000)
-  });
+  let response;
+  try {
+    response = await fetch(endpoint, {
+      method: 'POST',
+      headers: { 'Authorization': `Bearer ${apiKey}`, 'Content-Type': 'application/json', 'User-Agent': userAgent || process.env.LLM_USER_AGENT || 'buyer-assistant/1.0' },
+      body: requestBody,
+      signal: AbortSignal.timeout(90000)
+    });
+  } catch (error) {
+    const reason = error.cause?.code || error.cause?.message || error.message;
+    throw new Error(`Не удалось подключиться к API модели (${new URL(endpoint).host}): ${reason}. Проверьте интернет, доступ к workers.dev и настройки прокси.`);
+  }
   const data = await response.json().catch(() => ({}));
   if (!response.ok) throw new Error(data?.error?.message || `Ошибка API модели (${response.status}).`);
   const content = data?.choices?.[0]?.message?.content;
