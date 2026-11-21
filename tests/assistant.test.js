@@ -3,7 +3,7 @@ const assert = require('node:assert/strict');
 const { spawnSync } = require('node:child_process');
 const path = require('node:path');
 const { answer, findOptions, qualifies, within, catalog, cities, categories } = require('../server');
-const { buildSchema, buildSystemPrompt, extractExplicitCategoryBudgets, normalizeExplicitCategoryBudgets, normalizeNumericEquality, parseConversation, validateRequirements } = require('../parse');
+const { buildSchema, buildSystemPrompt, extractExplicitCategoryBudgets, normalizeExplicitCategoryBudgets, normalizeNumericEquality, normalizeUnsupportedRequirements, parseConversation, validateRequirements } = require('../parse');
 
 const basic = overrides => ({
   city_id: 'taganrog', city_mentioned: null, budget_rub: 15000, category_budgets: [],
@@ -343,6 +343,43 @@ test('parser rejects unknown category attributes and malformed operators instead
   assert.throws(() => validateRequirements({ ...valid, categories: ['chair'] }, cities, categories), /категории, которой нет/);
 });
 
+test('unsupported refrigerator width returns a contract-compliant no_match while retaining supported conditions', () => {
+  const parsed = basic({
+    city_id: 'moscow',
+    categories: ['refrigerator'],
+    budget_rub: 70000,
+    constraints: [
+      condition('refrigerator', 'width_cm', 'max', 70),
+      condition('refrigerator', 'no_frost', 'eq', true)
+    ]
+  });
+  const normalized = normalizeUnsupportedRequirements(parsed, categories);
+
+  assert.deepEqual(normalized.constraints, [condition('refrigerator', 'no_frost', 'eq', true)]);
+  assert.deepEqual(normalized.unsupported_constraints, [{
+    category: 'refrigerator', attribute_name: 'width_cm', requested_value: 'max: 70'
+  }]);
+  const result = answer(validateRequirements(normalized, cities, categories));
+  assert.equal(result.status, 'no_match');
+  assert.match(result.message, /width_cm.*холодильник.*max: 70/);
+  assert.deepEqual(Object.keys(result), ['status', 'message']);
+});
+
+test('unsupported category budget is recovered as the overall budget for a single unsupported item', () => {
+  const parsed = basic({
+    city_id: 'kazan',
+    categories: [],
+    unsupported_categories: ['электросамокат'],
+    budget_rub: null,
+    category_budgets: [{ category: 'electric_scooter', budget_rub: 40000 }]
+  });
+  const normalized = normalizeUnsupportedRequirements(parsed, categories);
+
+  assert.deepEqual(normalized.category_budgets, []);
+  assert.equal(normalized.budget_rub, 40000);
+  assert.deepEqual(answer(validateRequirements(normalized, cities, categories)).questions.map(question => question.field), ['categories']);
+});
+
 test('fractional user limits compare correctly against integer catalog widths', () => {
   const req = basic({ constraints: [condition('table', 'width_cm', 'max', 95.5)] });
   const fixture = [listing('t95', 'table', 100, { width_cm: 95 }), listing('t96', 'table', 100, { width_cm: 96 })];
@@ -376,17 +413,15 @@ test('unknown catalog values never satisfy color or touch-control filters', () =
   assert.ok(!matches.some(ad => ad.id === 'demo-2-3-11'));
 });
 
-test('unsupported buyer characteristics stop подбор and ask before dropping the condition', () => {
+test('unsupported buyer characteristics stop подбор with a contract-compliant no_match', () => {
   const req = basic({
     categories: ['lamp'],
     unsupported_constraints: [{ category: 'lamp', attribute_name: 'яркость', requested_value: 'не менее 1000 лм' }]
   });
   const result = answer(req);
-  assert.equal(result.status, 'clarify');
-  const question = result.questions.find(item => item.field === 'unsupported_constraints');
-  assert.ok(question);
-  assert.match(question.text, /Каталог не подтверждает.*яркость/);
-  assert.equal(question.suggestions[0].label, 'Продолжить без «яркость»');
+  assert.equal(result.status, 'no_match');
+  assert.match(result.message, /Каталог не содержит данных.*яркость/);
+  assert.deepEqual(Object.keys(result), ['status', 'message']);
 });
 
 test('parser accepts explicit unsupported attributes but still rejects unknown attributes in supported constraints', () => {
