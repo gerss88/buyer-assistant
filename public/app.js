@@ -3,20 +3,24 @@ const history = [];
 let listings = [];
 let cities = [];
 let categories = [];
-let busy = false;
+let activeRequest;
 
-fetch('/api/catalog').then(response => response.json()).then(data => {
-  listings = data.catalog || [];
-  cities = data.cities || [];
-  categories = data.categories || [];
-}).catch(() => {});
+async function loadCatalog() {
+  if (categories.length) return;
+  const response = await fetch('/api/catalog');
+  if (!response.ok) throw new Error('Не удалось загрузить каталог. Повторите запрос.');
+  const data = await response.json();
+  listings = data.catalog;
+  cities = data.cities;
+  categories = data.categories;
+}
 
 const price = value => `${Number(value).toLocaleString('ru-RU')} ₽`;
 const categoryById = id => categories.find(item => item.id === id);
 const cityName = id => cities.find(item => item.id === id)?.name || '';
 const attributeLabel = listing => {
   const definitions = categoryById(listing.category)?.attributes || {};
-  return Object.entries(listing.attributes || {}).filter(([key]) => definitions[key]).map(([key, value]) => {
+  return Object.entries(listing.attributes || {}).filter(([key]) => Object.hasOwn(definitions, key)).map(([key, value]) => {
     const definition = definitions[key];
     const display = typeof value === 'boolean' ? (value ? 'да' : 'нет') : String(value);
     return `${definition.name || key}: ${display}${definition.unit ? ` ${definition.unit}` : ''}`;
@@ -29,6 +33,11 @@ const conditionName = constraint => {
 
 function scrollToBottom() { const panel = $('#conversation'); panel.scrollTop = panel.scrollHeight; }
 function hideWelcome() { const welcome = $('#welcome'); if (welcome) welcome.remove(); }
+
+function setComposerBusy(busy) {
+  $('#sendButton').disabled = busy;
+  $('#chatInput').disabled = busy;
+}
 
 function addMessage(role, text, { track = true, error = false } = {}) {
   if (track) history.push({ role, text });
@@ -52,19 +61,19 @@ function addReplies(parent, options, mode = 'reply') {
   parent.append(group);
 }
 
-function clarificationReplies(result) {
-  const field = result.questions[0]?.field;
-  if (field === 'unsupported_constraints') return result.questions[0]?.suggestions || [];
+function clarificationReplies(question) {
+  const field = question.field;
+  if (field === 'unsupported_constraints') return question.suggestions || [];
   if (field === 'budget_rub') return [
     { label: '10 000 ₽', value: '10 000 ₽' }, { label: '15 000 ₽', value: '15 000 ₽' },
     { label: '20 000 ₽', value: '20 000 ₽' }, { label: 'Свой бюджет', value: '', mode: 'fill' }
   ];
   if (field === 'city_id') return cities.map(city => ({ label: city.name, value: city.name }));
-  if (field === 'categories') return categories.map(category => ({ label: category.name, value: category.name }));
+  if (field === 'categories') return categories.map(category => ({ label: category.name, value: `Подбери ${category.name.toLocaleLowerCase('ru')}.`, mode: 'fill' }));
   return [];
 }
 
-function resultCard(option, index, count, requirements) {
+function resultCard(option, index, requirements) {
   const ads = option.listing_ids.map(id => listings.find(item => item.id === id)).filter(Boolean);
   const card = document.createElement('article'); card.className = 'result-card'; card.dataset.variant = String(index);
   const kicker = document.createElement('div'); kicker.className = 'result-kicker';
@@ -107,7 +116,10 @@ function resultCard(option, index, count, requirements) {
   const detailsButton = document.createElement('button'); detailsButton.type = 'button'; detailsButton.dataset.details = '';
   detailsButton.textContent = 'Открыть объявления';
   actions.append(detailsButton);
-  card.append(kicker, header, meter, items, actions, descriptions);
+  const explanation = document.createElement('p');
+  explanation.className = 'listing-descriptions';
+  explanation.textContent = option.explanation;
+  card.append(kicker, header, meter, items, explanation, actions, descriptions);
   return card;
 }
 
@@ -118,14 +130,14 @@ function showOptions(options, requirements) {
   options.forEach((option, index) => {
     const tab = document.createElement('button'); tab.type = 'button'; tab.dataset.variantTab = String(index); tab.textContent = `Вариант ${index + 1}`;
     if (index === 0) tab.classList.add('active'); tabs.append(tab);
-    collection.append(resultCard(option, index, options.length, requirements));
+    collection.append(resultCard(option, index, requirements));
   });
   panel.append(tabs, collection);
   collection.querySelectorAll('.result-card').forEach((card, index) => { card.hidden = index !== 0; });
   if (options.length > 1) {
     const controls = document.createElement('div'); controls.className = 'compare-controls';
     const compare = document.createElement('button'); compare.type = 'button'; compare.dataset.compare = ''; compare.textContent = 'Сравнить варианты';
-    const cheaper = document.createElement('button'); cheaper.type = 'button'; cheaper.dataset.cheaper = ''; cheaper.textContent = 'Дешевле';
+    const cheaper = document.createElement('button'); cheaper.type = 'button'; cheaper.dataset.cheaper = ''; cheaper.textContent = 'Самый дешёвый';
     const comparePanel = document.createElement('div'); comparePanel.className = 'comparison'; comparePanel.hidden = true;
     options.forEach((option, index) => {
       const row = document.createElement('div'); row.className = 'comparison-row';
@@ -144,7 +156,11 @@ function showOptions(options, requirements) {
 function showNoMatchActions(requirements) {
   const row = document.createElement('div'); row.className = 'message assistant-message';
   const buttons = [
-    { label: 'Увеличить бюджет', value: 'Хочу увеличить бюджет до ', mode: 'fill' },
+    ...(requirements.budget_rub != null ? [{ label: 'Увеличить бюджет', value: 'Хочу увеличить общий бюджет до ', mode: 'fill' }] : []),
+    ...requirements.category_budgets.map(({ category }) => {
+      const name = categoryById(category)?.name || category;
+      return { label: `Изменить лимит · ${name}`, value: `Измени лимит для категории «${name}» до `, mode: 'fill' };
+    }),
     ...requirements.constraints.map(constraint => ({ label: `Ослабить: ${conditionName(constraint)}`, value: `Больше не учитывай параметр «${categoryById(constraint.category)?.attributes?.[constraint.attribute]?.name || constraint.attribute}» для категории «${categoryById(constraint.category)?.name || constraint.category}»`, mode: 'reply' })),
     { label: 'Выбрать другой город', value: 'Хочу выбрать другой город: ', mode: 'fill' }
   ];
@@ -152,6 +168,7 @@ function showNoMatchActions(requirements) {
 }
 
 const initialResultsEmpty = $('#resultsEmpty').innerHTML;
+const initialWelcome = $('#welcome').cloneNode(true);
 
 function resetResultsEmpty() {
   const empty = $('#resultsEmpty');
@@ -171,24 +188,12 @@ function showNoMatchResult(message) {
   empty.append(zero, heading, detail);
 }
 
-function selectedCityInLastReply() {
-  const lastUserText = [...history].reverse().find(message => message.role === 'user')?.text.trim().toLocaleLowerCase('ru');
-  if (!lastUserText) return false;
-  return cities.some(city => [city.name, ...(city.aliases || [])].some(alias =>
-    lastUserText.includes(alias.toLocaleLowerCase('ru'))
-  ));
-}
-
 function renderResult(result, requirements) {
   if (result.status === 'clarify') {
     $('#resultsContent').hidden = true; $('#resultsEmpty').hidden = false;
     resetResultsEmpty();
-    const question = result.questions[0];
-    let text = question?.text || 'Уточните, пожалуйста, детали покупки.';
-    if (question?.field === 'city_id' && !requirements.city_mentioned) text = 'В каком городе искать?';
-    if (question?.field === 'budget_rub' && selectedCityInLastReply()) text = 'Отлично, город понял. Какой у вас бюджет?';
-    const row = addMessage('assistant', text);
-    addReplies(row, clarificationReplies({ questions: question ? [question] : [] }));
+    const row = addMessage('assistant', result.questions.map(question => question.text).join('\n\n'));
+    for (const question of result.questions) addReplies(row, clarificationReplies(question));
   } else if (result.status === 'no_match') {
     $('#resultsContent').hidden = true; $('#resultsEmpty').hidden = false;
     showNoMatchResult(result.message);
@@ -201,28 +206,46 @@ function renderResult(result, requirements) {
   }
 }
 
-async function sendMessage(raw) {
+async function sendMessage(raw, retry = false) {
   const text = raw.trim();
-  if (!text || busy) return;
-  // API accepts up to 20 alternating messages. Keep the latest context
-  // instead of blocking the user after 20 messages.
-  while (history.length >= 20) {
-    // History is stored as user/assistant pairs; drop the oldest complete pair.
-    history.splice(0, 2);
-  }
-  addMessage('user', text);
+  if (!text || activeRequest) return;
+  const request = new AbortController();
+  activeRequest = request;
+  document.querySelectorAll('#conversation .quick-replies').forEach(group => group.remove());
+  if (!retry) addMessage('user', text, { track: false });
   $('#chatInput').value = ''; $('#chatInput').style.height = 'auto';
-  busy = true; $('#sendButton').disabled = true; $('#chatInput').disabled = true;
+  $('#resultsContent').hidden = true; $('#resultsEmpty').hidden = false;
+  resetResultsEmpty();
+  setComposerBusy(true);
   const typing = document.createElement('div'); typing.className = 'typing'; typing.textContent = 'Подбираю по каталогу…'; $('#conversation').append(typing); scrollToBottom();
   try {
-    const response = await fetch('/api/chat', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ messages: history }) });
+    await loadCatalog();
+    if (request.signal.aborted) return;
+    const message = { role: 'user', text };
+    const response = await fetch('/api/chat', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ messages: [...history, message] }), signal: request.signal
+    });
     const data = await response.json();
+    if (request.signal.aborted) return;
     if (!response.ok) throw new Error(data.error || 'Не удалось получить ответ помощника.');
+    history.push(message);
     renderResult(data.result, data.requirements);
+    if (history.length === 20) {
+      const summary = { role: 'user', text: `Состояние покупки из предыдущих реплик: ${JSON.stringify(data.requirements)}` };
+      history.splice(0, history.length - 1, summary);
+    }
   } catch (error) {
-    addMessage('assistant', error.message || 'Не получилось связаться с помощником. Попробуйте ещё раз.', { error: true });
+    if (request.signal.aborted) return;
+    const row = addMessage('assistant', error.message || 'Не получилось связаться с помощником. Попробуйте ещё раз.', { error: true, track: false });
+    addReplies(row, [{ label: 'Повторить запрос', value: text }], 'retry');
   } finally {
-    typing.remove(); busy = false; $('#sendButton').disabled = false; $('#chatInput').disabled = false; $('#chatInput').focus();
+    typing.remove();
+    if (activeRequest === request) {
+      activeRequest = undefined;
+      setComposerBusy(false);
+      $('#chatInput').focus();
+    }
   }
 }
 
@@ -231,27 +254,17 @@ $('#chatInput').addEventListener('input', event => { event.target.style.height =
 $('#chatInput').addEventListener('keydown', event => { if (event.key === 'Enter' && !event.shiftKey) { event.preventDefault(); $('#chatForm').requestSubmit(); } });
 $('#conversation').addEventListener('click', event => {
   const button = event.target.closest('button'); if (!button) return;
+  if (button.dataset.retry && !activeRequest) {
+    button.closest('.error-message').remove();
+    sendMessage(button.dataset.retry, true);
+  }
   if (button.dataset.reply) sendMessage(button.dataset.reply);
   if (button.dataset.fill !== undefined) { $('#chatInput').value = button.dataset.fill; $('#chatInput').focus(); }
-  if (button.dataset.details !== undefined) {
-    const description = button.closest('.result-card').querySelector('.listing-descriptions');
-    description.hidden = !description.hidden; button.textContent = description.hidden ? 'Открыть объявления' : 'Скрыть описания';
-  }
-  if (button.dataset.compare !== undefined) {
-    const panel = button.closest('.result-list').querySelector('.comparison'); panel.hidden = !panel.hidden;
-    button.textContent = panel.hidden ? 'Сравнить варианты' : 'Скрыть сравнение';
-  }
-  if (button.dataset.cheaper !== undefined) {
-    const cards = [...button.closest('.result-list').querySelectorAll('.result-card')];
-    const showAll = cards.some(card => card.hidden);
-    cards.forEach((card, index) => { card.hidden = !showAll && index > 0; });
-    button.textContent = showAll ? 'Только дешевле' : 'Показать все варианты';
-  }
 });
 $('#resultsPanel').addEventListener('click', event => {
   const button = event.target.closest('button'); if (!button) return;
   if (button.dataset.details !== undefined) {
-    const description = button.closest('.result-card').querySelector('.listing-descriptions');
+    const description = button.closest('.result-card').querySelector('div.listing-descriptions');
     description.hidden = !description.hidden; button.textContent = description.hidden ? 'Открыть объявления' : 'Скрыть описания';
   }
   if (button.dataset.variantTab !== undefined) {
@@ -264,21 +277,18 @@ $('#resultsPanel').addEventListener('click', event => {
     button.textContent = panel.hidden ? 'Сравнить варианты' : 'Скрыть сравнение';
   }
   if (button.dataset.cheaper !== undefined) {
-    const tabs = [...$('#resultsContent').querySelectorAll('[data-variant-tab]')];
-    const cards = [...$('#resultsContent').querySelectorAll('.result-card')];
-    const showAll = button.dataset.showAll === 'true';
-    cards.forEach((card, index) => { card.hidden = !showAll && index > 0; });
-    tabs.forEach((tab, index) => { tab.hidden = !showAll && index > 0; tab.classList.toggle('active', index === 0); });
-    button.dataset.showAll = String(!showAll); button.textContent = showAll ? 'Дешевле' : 'Показать все';
+    $('[data-variant-tab="0"]').click();
   }
 });
 $('#newChat').addEventListener('click', () => {
-  if (busy) return;
+  activeRequest?.abort();
+  activeRequest = undefined;
+  setComposerBusy(false);
   history.length = 0;
   resetResultsEmpty();
   $('#resultsContent').innerHTML = ''; $('#resultsContent').hidden = true; $('#resultsEmpty').hidden = false;
-  $('#conversation').innerHTML = '<div class="welcome" id="welcome"><h1>Что подберём?</h1><p>Напишите, что нужно, в каком городе и на какую сумму. Можно обычными словами.</p><div class="suggestions" id="suggestions"><button type="button" data-reply="Стол не шире метра, кресло и лампа. Таганрог. До 15 000 ₽ за всё.">Стол, кресло и лампа · Таганрог</button><button type="button" data-reply="Диван до 50 000 ₽ в Москве">Диван · Москва</button><button type="button" data-reply="Кровать шириной от 140 см в Казани">Кровать · Казань</button></div></div>';
-  $('#chatInput').value = ''; $('#chatInput').focus();
+  $('#conversation').replaceChildren(initialWelcome.cloneNode(true));
+  $('#chatInput').value = ''; $('#chatInput').style.height = 'auto'; $('#chatInput').focus();
 });
 $('#themeToggle').addEventListener('click', () => {
   const isDark = document.body.classList.toggle('dark');

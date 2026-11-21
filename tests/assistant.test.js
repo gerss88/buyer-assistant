@@ -1,7 +1,9 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
+const { spawnSync } = require('node:child_process');
+const path = require('node:path');
 const { answer, findOptions, qualifies, within, catalog, cities, categories } = require('../server');
-const { buildSchema, buildSystemPrompt, extractExplicitCategoryBudgets, normalizeExplicitCategoryBudgets, normalizeNumericEquality, validateRequirements } = require('../parse');
+const { buildSchema, buildSystemPrompt, extractExplicitCategoryBudgets, normalizeExplicitCategoryBudgets, normalizeNumericEquality, parseConversation, validateRequirements } = require('../parse');
 
 const basic = overrides => ({
   city_id: 'taganrog', city_mentioned: null, budget_rub: 15000, category_budgets: [],
@@ -11,6 +13,73 @@ const basic = overrides => ({
 const condition = (category, attribute, operator, value) => ({ category, attribute, operator, value });
 const listing = (id, category, price_rub, attributes, city_id = 'taganrog') => ({
   id, category, title: id, description: '', price_rub, city_id, attributes
+});
+
+test('CLI rejects invalid dialogue without writing to stdout', () => {
+  const root = path.resolve(__dirname, '..');
+  const result = spawnSync(process.execPath, ['run', '--catalog', 'data/catalog.json'], {
+    cwd: root, input: JSON.stringify({ messages: [{ role: 'assistant', text: 'Какой бюджет?' }] }), encoding: 'utf8'
+  });
+  assert.equal(result.status, 2);
+  assert.equal(result.stdout, '');
+  assert.match(result.stderr, /Ожидается роль user/);
+});
+
+test('parser retries a reset before TLS and returns the model conditions', async () => {
+  const originalFetch = global.fetch;
+  const requirements = basic({});
+  let attempts = 0;
+  global.fetch = async () => {
+    attempts++;
+    if (attempts === 1) {
+      const cause = Object.assign(new Error('Client network socket disconnected before secure TLS connection was established'), { code: 'ECONNRESET' });
+      throw new TypeError('fetch failed', { cause });
+    }
+    return new Response(JSON.stringify({ choices: [{ message: { content: JSON.stringify(requirements) } }] }));
+  };
+  try {
+    const messages = [{ role: 'user', text: 'Таганрог. Стол. Общий бюджет 15 000 рублей.' }];
+    const result = await parseConversation(messages, { cities, categories, baseUrl: 'http://127.0.0.1/v1', apiKey: 'test' });
+    assert.equal(attempts, 2);
+    assert.deepEqual(result, requirements);
+  } finally {
+    global.fetch = originalFetch;
+  }
+});
+
+test('a new search and its clarification exclude the previous purchase from the model history', async () => {
+  const previous = [
+    { role: 'user', text: 'Таганрог, стол до 10 000 ₽ и кресло до 5000 ₽. Всего 15 000 ₽.' },
+    { role: 'assistant', text: 'Нашёл подходящие комплекты.' }
+  ];
+  const lamp = basic({ city_id: 'moscow', categories: ['lamp'], budget_rub: null });
+  const originalFetch = global.fetch;
+  const requests = [];
+  global.fetch = async (_, options) => {
+    const history = JSON.parse(options.body).messages.slice(1);
+    requests.push(history.map(({ role, content }) => ({ role, text: content })));
+    const budget = history.at(-1).content === '3000 ₽' ? 3000 : null;
+    return new Response(JSON.stringify({ choices: [{ message: { content: JSON.stringify({ ...lamp, budget_rub: budget }) } }] }));
+  };
+  const options = { cities, categories, baseUrl: 'http://127.0.0.1/v1', apiKey: 'test' };
+  try {
+    const newSearch = { role: 'user', text: 'А теперь подбери лампу в Москве.' };
+    const requirements = await parseConversation([...previous, newSearch], options);
+    assert.deepEqual(requests[0], [newSearch]);
+    assert.deepEqual(answer(requirements).questions.map(question => question.field), ['budget_rub']);
+    const followUp = [newSearch, { role: 'assistant', text: 'Какой бюджет на эту покупку?' }, { role: 'user', text: '3000 ₽' }];
+    assert.equal((await parseConversation([...previous, ...followUp], options)).budget_rub, 3000);
+    assert.deepEqual(requests[1], followUp);
+
+    const carryOver = { role: 'user', text: 'Теперь подбери лампу в Москве с тем же бюджетом.' };
+    await parseConversation([...previous, carryOver], options);
+    assert.deepEqual(requests[2], [...previous, carryOver]);
+    const edit = { role: 'user', text: 'Оставь только кресло.' };
+    await parseConversation([...previous, edit], options);
+    assert.deepEqual(requests[3], [...previous, edit]);
+  } finally {
+    global.fetch = originalFetch;
+  }
 });
 
 test('expanded catalog conforms to the generic listing shape and limit', () => {
@@ -86,8 +155,8 @@ test('dynamic parser schema includes the expanded city, category, and attribute 
   assert.match(prompt, /category_budgets/);
   assert.match(prompt, /Не превращай бюджеты категорий в constraints/);
   assert.match(prompt, /Никогда не пропускай такое условие/);
-  assert.match(prompt, /НОВОЙ задачей/);
-  assert.match(prompt, /полностью сбрось/i);
+  assert.match(prompt, /заменяет список категорий и сохраняет город и общий бюджет/);
+  assert.match(prompt, /Если новый бюджет не назван.*верни budget_rub=null/);
 });
 
 test('parser validation is category and attribute metadata driven', () => {
@@ -227,7 +296,7 @@ test('options contain exactly one requested category and cheapest results come f
 });
 
 test('multi-category bundle ranking sorts by final total, not listing traversal order', () => {
-  const fixture = [listing('t-cheap', 'table', 100, {}), listing('t-costly', 'table', 200, {}), listing('c-cheap', 'chair', 100, {}), listing('c-costly', 'chair', 500, {})];
+  const fixture = [listing('t-cheap', 'table', 100, {}), listing('t-costly', 'table', 200, {}), listing('c-cheap', 'chair', 100, {}), listing('c-costly', 'chair', 500, {}), listing('c-costliest', 'chair', 700, {})];
   const result = findOptions(basic({ categories: ['table', 'chair'], budget_rub: 1000 }), fixture);
   assert.deepEqual(result.map(option => option.total), [200, 300, 600]);
 });
@@ -255,7 +324,7 @@ test('clarification asks all missing primary fields in contract order', () => {
 test('single-product request asks for its own budget instead of inheriting a kit budget', () => {
   const result = answer(basic({ categories: ['lamp'], budget_rub: null }));
   assert.equal(result.status, 'clarify');
-  assert.equal(result.questions.find(question => question.field === 'budget_rub').text, 'Какой бюджет рассматриваете на эту покупку?');
+  assert.match(result.questions.find(question => question.field === 'budget_rub').text, /Какой бюджет.*на эту покупку/);
 });
 
 test('unsupported city and category ask for a supported alternative', () => {
@@ -270,7 +339,15 @@ test('parser rejects unknown category attributes and malformed operators instead
   assert.equal(validateRequirements(valid, cities, categories), valid);
   assert.throws(() => validateRequirements({ ...valid, categories: ['table', 'table'] }, cities, categories), /категории/);
   assert.throws(() => validateRequirements({ ...valid, constraints: [condition('table', 'missing_attr', 'max', 100)] }, cities, categories), /характеристику/);
-  assert.throws(() => validateRequirements({ ...valid, constraints: [condition('chair', 'adjustable_height', 'max', true)] }, cities, categories), /Булевую/);
+  assert.throws(() => validateRequirements({ ...valid, categories: ['chair'], constraints: [condition('chair', 'adjustable_height', 'max', true)] }, cities, categories), /Булевую/);
+  assert.throws(() => validateRequirements({ ...valid, categories: ['chair'] }, cities, categories), /категории, которой нет/);
+});
+
+test('fractional user limits compare correctly against integer catalog widths', () => {
+  const req = basic({ constraints: [condition('table', 'width_cm', 'max', 95.5)] });
+  const fixture = [listing('t95', 'table', 100, { width_cm: 95 }), listing('t96', 'table', 100, { width_cm: 96 })];
+  assert.deepEqual(answer(validateRequirements(req, cities, categories), fixture).options[0].listing_ids, ['t95']);
+  assert.equal(answer(req, fixture).options.length, 1);
 });
 
 test('lamp color and touch-control filters use only catalog-confirmed facts', () => {
@@ -308,7 +385,7 @@ test('unsupported buyer characteristics stop подбор and ask before droppin
   assert.equal(result.status, 'clarify');
   const question = result.questions.find(item => item.field === 'unsupported_constraints');
   assert.ok(question);
-  assert.match(question.text, /не буду игнорировать/);
+  assert.match(question.text, /Каталог не подтверждает.*яркость/);
   assert.equal(question.suggestions[0].label, 'Продолжить без «яркость»');
 });
 
@@ -406,6 +483,17 @@ test('explicit category price caps repair Gemma budget values misparsed as produ
   assert.equal(validateRequirements(normalized, cities, categories), normalized);
 });
 
+test('Kelvin values do not turn into price caps or disappear when a price uses the same number', () => {
+  const request = text => [{ role: 'user', text }];
+  assert.deepEqual(extractExplicitCategoryBudgets(request('Лампа до 5000 К в Таганроге.'), categories), []);
+  assert.deepEqual(extractExplicitCategoryBudgets(request('Лампа до 5000К в Таганроге.'), categories), []);
+  assert.deepEqual(extractExplicitCategoryBudgets(request('Лампа до 1.5к.'), categories), [{ category: 'lamp', budget_rub: 1500 }]);
+  const parsed = basic({ categories: ['lamp'], constraints: [condition('lamp', 'color_temperature_k', 'max', 5000)] });
+  const normalized = normalizeExplicitCategoryBudgets(parsed, request('Лампа до 5000 К и до 5000 ₽.'), categories);
+  assert.deepEqual(normalized.category_budgets, [{ category: 'lamp', budget_rub: 5000 }]);
+  assert.deepEqual(normalized.constraints, parsed.constraints);
+});
+
 test('three categories keep three independent budgets', () => {
   const req = basic({
     budget_rub: null,
@@ -479,6 +567,6 @@ test('no-match messages add the word городе without declining the city nam
   });
   const result = answer(req, [listing('table-over-cap', 'table', 1000, {})]);
   assert.equal(result.status, 'no_match');
-  assert.match(result.message, /В городе Таганрог не нашёл/);
+  assert.match(result.message, /В городе Таганрог нет подходящих объявлений/);
   assert.doesNotMatch(result.message, /В Таганроге/);
 });

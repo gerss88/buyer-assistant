@@ -1,6 +1,7 @@
 const http = require('node:http');
 const fs = require('node:fs');
 const path = require('node:path');
+const { InputError, loadCatalog, parseJson, validateRequest } = require('./input');
 
 const ROOT = __dirname;
 const envFile = path.join(ROOT, '.env');
@@ -12,12 +13,11 @@ if (fs.existsSync(envFile)) {
   }
 }
 
-const catalogPath = path.join(ROOT, 'data/catalog.json');
 const citiesPath = path.join(ROOT, 'data/cities.json');
 const categoriesPath = path.join(ROOT, 'data/categories.json');
-const catalog = JSON.parse(fs.readFileSync(catalogPath, 'utf8'));
 const cities = JSON.parse(fs.readFileSync(citiesPath, 'utf8'));
 const categories = JSON.parse(fs.readFileSync(categoriesPath, 'utf8'));
+const catalog = loadCatalog(path.join(ROOT, 'data/catalog.json'), cities, categories);
 const cityById = Object.fromEntries(cities.map(city => [city.id, city]));
 const categoryById = Object.fromEntries(categories.map(category => [category.id, category]));
 const { parseConversation, validateRequirements } = require('./parse');
@@ -53,37 +53,26 @@ function qualifies(ad, requirements) {
 
 function findOptions(requirements, sourceCatalog = catalog) {
   const categoryBudgets = new Map((requirements.category_budgets || []).map(item => [item.category, item.budget_rub]));
-  const totalBudget = requirements.budget_rub ?? requirements.categories.reduce((sum, category) => sum + (categoryBudgets.get(category) ?? 0), 0);
-  const pools = requirements.categories.map(category => sourceCatalog
-    .filter(ad => ad.category === category && qualifies(ad, requirements) && (!categoryBudgets.has(category) || ad.price_rub <= categoryBudgets.get(category)))
-    .sort((left, right) => left.price_rub - right.price_rub));
-  if (pools.some(pool => pool.length === 0)) return [];
-
-  const cheapestRest = Array(pools.length + 1).fill(0);
-  for (let i = pools.length - 1; i >= 0; i--) cheapestRest[i] = cheapestRest[i + 1] + pools[i][0].price_rub;
-  const results = [];
-  function visit(index, picked, total) {
-    if (results.length >= 3 || total + cheapestRest[index] > totalBudget) return;
-    if (index === pools.length) {
-      results.push({ ads: picked, total });
-      results.sort((left, right) => left.total - right.total);
-      if (results.length > 3) results.pop();
-      return;
-    }
-    if (results.length === 3 && total + cheapestRest[index] >= results[2].total) return;
-    for (const ad of pools[index]) {
-      if (total + ad.price_rub + cheapestRest[index + 1] > totalBudget) break;
-      visit(index + 1, [...picked, ad], total + ad.price_rub);
-      if (results.length >= 3) break;
-    }
+  const totalBudget = requirements.budget_rub ?? Number.MAX_SAFE_INTEGER;
+  let results = [{ ads: [], total: 0 }];
+  for (const category of requirements.categories) {
+    const pool = sourceCatalog
+      .filter(ad => ad.category === category && qualifies(ad, requirements) && ad.price_rub <= (categoryBudgets.get(category) ?? totalBudget))
+      .sort((left, right) => left.price_rub - right.price_rub)
+      .slice(0, 3);
+    // For any later item, the same bundle with each of the three cheaper items already ranks ahead of it.
+    results = results.flatMap(option => pool.map(ad => ({ ads: [...option.ads, ad], total: option.total + ad.price_rub })))
+      .filter(option => option.total <= totalBudget)
+      .sort((left, right) => left.total - right.total)
+      .slice(0, 3);
+    if (!results.length) break;
   }
-  visit(0, [], 0);
   return results;
 }
 
 function describeAttributes(ad) {
   const definitions = categoryById[ad.category]?.attributes || {};
-  return Object.entries(ad.attributes || {}).filter(([key]) => definitions[key]).map(([key, value]) => {
+  return Object.entries(ad.attributes || {}).filter(([key]) => Object.hasOwn(definitions, key)).map(([key, value]) => {
     const definition = definitions[key];
     const display = typeof value === 'boolean' ? (value ? 'да' : 'нет') : String(value);
     return `${definition.name || key}: ${display}${definition.unit ? ` ${definition.unit}` : ''}`;
@@ -108,7 +97,10 @@ function answer(requirements, sourceCatalog = catalog) {
   }
   const categoryBudgets = new Map((requirements.category_budgets || []).map(item => [item.category, item.budget_rub]));
   const everyCategoryHasBudget = requirements.categories.length > 0 && requirements.categories.every(category => categoryBudgets.has(category));
-  if (requirements.budget_rub === null && !everyCategoryHasBudget) missing.push({ field: 'budget_rub', text: requirements.categories.length > 1 ? 'Какой общий бюджет рассматриваете на весь комплект? Отдельные лимиты по товарам я сохраню.' : 'Какой бюджет рассматриваете на эту покупку?' });
+  if (requirements.budget_rub === null && !everyCategoryHasBudget) {
+    const question = requirements.categories.length > 1 ? 'Какой бюджет на весь комплект?' : 'Какой бюджет на эту покупку?';
+    missing.push({ field: 'budget_rub', text: `${question}${categoryBudgets.size ? ' Учту и заданные лимиты по товарам.' : ''}` });
+  }
   if (requirements.unsupported_constraints?.length) {
     const details = requirements.unsupported_constraints.map(item => {
       const categoryName = categoryById[item.category]?.name || item.category;
@@ -116,7 +108,7 @@ function answer(requirements, sourceCatalog = catalog) {
     });
     missing.push({
       field: 'unsupported_constraints',
-      text: `В каталоге нет структурированной характеристики для ${details.join(', ')}. Я не буду игнорировать это условие или показывать непроверенные объявления как подходящие. Можно продолжить подбор без этого требования.`,
+      text: `Каталог не подтверждает ${details.join(', ')}. Можно изменить требование или продолжить подбор без него.`,
       suggestions: requirements.unsupported_constraints.map(item => ({
         label: `Продолжить без «${item.attribute_name}»`,
         value: `Убери требование «${item.attribute_name}» для категории «${categoryById[item.category]?.name || item.category}» и продолжи подбор без него.`
@@ -131,13 +123,18 @@ function answer(requirements, sourceCatalog = catalog) {
     const unavailable = requirements.categories.filter((category, index) => pools[index].length === 0);
     const place = cityById[requirements.city_id].name;
     const message = unavailable.length
-      ? `В городе ${place} не нашёл ${unavailable.map(category => {
-        const name = categoryById[category].name.toLowerCase();
+      ? `В городе ${place} нет подходящих объявлений по следующим категориям: ${unavailable.map(category => {
+        const name = categoryById[category].name;
+        if (!sourceCatalog.some(ad => ad.city_id === requirements.city_id && ad.category === category)) {
+          return `${name} (нет объявлений)`;
+        }
         return categoryBudgets.has(category)
-          ? `${name} в пределах ${categoryBudgets.get(category).toLocaleString('ru-RU')} ₽ с указанными характеристиками`
-          : `${name} с такими характеристиками`;
-      }).join(', ')}. Можно ослабить ограничение или выбрать другой город.`
-      : `Самый недорогой полный комплект в городе ${place} стоит ${pools.reduce((sum, pool) => sum + Math.min(...pool.map(ad => ad.price_rub)), 0).toLocaleString('ru-RU')} ₽, это выше бюджета ${requirements.budget_rub.toLocaleString('ru-RU')} ₽.`;
+          ? `${name} (лимит ${categoryBudgets.get(category).toLocaleString('ru-RU')} ₽ и указанные характеристики)`
+          : `${name} (не подтверждены указанные характеристики)`;
+      }).join(', ')}. Можно уточнить характеристики, изменить лимит или выбрать другой город.`
+      : requirements.budget_rub === null
+        ? 'Общая стоимость комплекта слишком велика. Уточните лимиты или выберите другие категории.'
+        : `Самый недорогой полный комплект в городе ${place} стоит ${pools.reduce((sum, pool) => sum + Math.min(...pool.map(ad => ad.price_rub)), 0).toLocaleString('ru-RU')} ₽ при бюджете ${requirements.budget_rub.toLocaleString('ru-RU')} ₽. Можно увеличить бюджет или изменить условия.`;
     return { status: 'no_match', message };
   }
   return { status: 'ok', options: options.map(option => ({
@@ -145,52 +142,72 @@ function answer(requirements, sourceCatalog = catalog) {
     total_rub: option.total,
     explanation: option.ads.map(ad => {
       const attributes = describeAttributes(ad);
-      return `${categoryById[ad.category].name.toLowerCase()}: «${ad.title}» — ${ad.price_rub.toLocaleString('ru-RU')} ₽${attributes ? `, ${attributes}` : ''}`;
+      return `${categoryById[ad.category].name} за ${ad.price_rub.toLocaleString('ru-RU')} ₽${attributes ? ` (${attributes})` : ''}`;
     }).join('; ')
   })) };
 }
 
-const mime = { '.html': 'text/html; charset=utf-8', '.css': 'text/css; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.json': 'application/json; charset=utf-8' };
-const server = http.createServer((req, res) => {
-  const url = new URL(req.url, 'http://localhost');
-  if (req.method === 'GET' && url.pathname === '/api/catalog') return json(res, 200, { catalog, cities, categories });
-  if (req.method === 'POST' && url.pathname === '/api/chat') {
-    let raw = '';
-    req.on('data', chunk => { raw += chunk; if (raw.length > 200000) req.destroy(); });
-    req.on('end', async () => {
-      try {
-        const body = JSON.parse(raw);
-        if (!Array.isArray(body.messages) || !body.messages.length || body.messages.length > 20 || body.messages[0]?.role !== 'user' || body.messages.at(-1)?.role !== 'user' || body.messages.some((message, index) => !['user', 'assistant'].includes(message.role) || typeof message.text !== 'string' || !message.text.trim() || (index && body.messages[index - 1].role === message.role))) {
-          return json(res, 400, { error: 'Передайте корректную историю диалога: до 20 чередующихся сообщений.' });
-        }
-        const requirements = await parseConversation(body.messages, {
-          cities, categories,
-          baseUrl: process.env.LLM_BASE_URL,
-          model: process.env.LLM_MODEL,
-          apiKey: process.env.LLM_API_KEY,
-          userAgent: process.env.LLM_USER_AGENT
-        });
-        json(res, 200, { result: answer(requirements), requirements });
-      } catch (error) {
-        console.error(error.message || error);
-        json(res, 502, { error: error.message || 'Не удалось обработать запрос.' });
-      }
-    });
-    return;
-  }
-  if (req.method !== 'GET' && req.method !== 'HEAD') return json(res, 405, { error: 'Method not allowed' });
-  const requested = url.pathname === '/' ? '/index.html' : url.pathname;
-  const publicRoot = path.resolve(ROOT, 'public');
-  const file = path.resolve(publicRoot, `.${requested}`);
-  if (!file.startsWith(publicRoot + path.sep)) return json(res, 403, { error: 'Forbidden' });
-  fs.readFile(file, (error, data) => {
-    if (error) return json(res, 404, { error: 'Not found' });
-    res.writeHead(200, { 'Content-Type': mime[path.extname(file)] || 'application/octet-stream' });
-    res.end(req.method === 'HEAD' ? undefined : data);
+async function chat(messages, sourceCatalog) {
+  const requirements = await parseConversation(messages, {
+    cities, categories,
+    baseUrl: process.env.LLM_BASE_URL,
+    model: process.env.LLM_MODEL,
+    apiKey: process.env.LLM_API_KEY,
+    userAgent: process.env.LLM_USER_AGENT
   });
-});
+  return { result: answer(requirements, sourceCatalog), requirements };
+}
 
-const port = Number(process.env.PORT || 4173);
-if (require.main === module) server.listen(port, '127.0.0.1', () => console.log(`Локальный сайт: http://127.0.0.1:${port}`));
+const staticFiles = new Map([
+  ['/', ['index.html', 'text/html']],
+  ['/index.html', ['index.html', 'text/html']],
+  ['/styles.css', ['styles.css', 'text/css']],
+  ['/app.js', ['app.js', 'text/javascript']]
+]);
 
-module.exports = { answer, describeAttributes, findOptions, qualifies, validateRequirements, within, catalog, cities, categories };
+function createServer(sourceCatalog = catalog) {
+  return http.createServer(async (req, res) => {
+    try {
+      const { pathname } = new URL(req.url, 'http://localhost');
+      if (req.method === 'GET' && pathname === '/api/catalog') {
+        return json(res, 200, { catalog: sourceCatalog, cities, categories });
+      }
+      if (req.method === 'POST' && pathname === '/api/chat') {
+        const chunks = [];
+        let size = 0;
+        for await (const chunk of req) {
+          size += chunk.length;
+          if (size > 65536) {
+            if (!res.headersSent) json(res, 413, { error: 'Запрос слишком большой. Сократите историю диалога.' });
+          } else {
+            chunks.push(chunk);
+          }
+        }
+        if (res.headersSent) return;
+        const messages = validateRequest(parseJson(Buffer.concat(chunks).toString('utf8'), 'Запрос'));
+        return json(res, 200, await chat(messages, sourceCatalog));
+      }
+      if (req.method !== 'GET' && req.method !== 'HEAD') return json(res, 405, { error: 'Метод не поддерживается.' });
+      const file = staticFiles.get(pathname);
+      if (!file) return json(res, 404, { error: 'Страница не найдена.' });
+      const [name, type] = file;
+      const data = await fs.promises.readFile(path.join(ROOT, 'public', name));
+      res.writeHead(200, { 'Content-Type': `${type}; charset=utf-8`, 'Content-Length': data.length });
+      res.end(req.method === 'HEAD' ? undefined : data);
+    } catch (error) {
+      if (res.destroyed || res.headersSent) return;
+      if (error instanceof InputError) return json(res, 400, { error: error.message });
+      console.error(error.message);
+      return json(res, 502, { error: error.message || 'Не удалось обработать запрос.' });
+    }
+  });
+}
+
+if (require.main === module) {
+  const port = Number(process.env.PORT || 4173);
+  const servingCatalog = process.env.CATALOG_PATH ? loadCatalog(process.env.CATALOG_PATH, cities, categories) : catalog;
+  const server = createServer(servingCatalog);
+  server.listen(port, '127.0.0.1', () => console.log(`Локальный сайт: http://127.0.0.1:${server.address().port}`));
+}
+
+module.exports = { answer, chat, createServer, describeAttributes, findOptions, qualifies, validateRequirements, within, catalog, cities, categories };
