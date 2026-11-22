@@ -207,7 +207,7 @@ if (require.main === module) {
   const port = Number(process.env.PORT || 4173);
   const servingCatalog = process.env.CATALOG_PATH ? loadCatalog(process.env.CATALOG_PATH, cities, categories) : catalog;
   const server = createServer(servingCatalog);
-  server.listen(port, '127.0.0.1', () => console.log(`Локальный сайт: http://127.0.0.1:${server.address().port}`));
+  server.listen(port, '0.0.0.0', () => console.log(`Сайт запущен на порту ${server.address().port}`));
 }
 
 module.exports = { answer, chat, createServer, describeAttributes, findOptions, qualifies, validateRequirements, within, catalog, cities, categories };
