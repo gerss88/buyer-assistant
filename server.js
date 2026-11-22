@@ -101,21 +101,18 @@ function answer(requirements, sourceCatalog = catalog) {
     const question = requirements.categories.length > 1 ? 'Какой бюджет на весь комплект?' : 'Какой бюджет на эту покупку?';
     missing.push({ field: 'budget_rub', text: `${question}${categoryBudgets.size ? ' Учту и заданные лимиты по товарам.' : ''}` });
   }
+  if (missing.length) return { status: 'clarify', questions: missing };
+
   if (requirements.unsupported_constraints?.length) {
     const details = requirements.unsupported_constraints.map(item => {
       const categoryName = categoryById[item.category]?.name || item.category;
       return `«${item.attribute_name}» (${categoryName.toLocaleLowerCase('ru')}: ${item.requested_value})`;
     });
-    missing.push({
-      field: 'unsupported_constraints',
-      text: `Каталог не подтверждает ${details.join(', ')}. Можно изменить требование или продолжить подбор без него.`,
-      suggestions: requirements.unsupported_constraints.map(item => ({
-        label: `Продолжить без «${item.attribute_name}»`,
-        value: `Убери требование «${item.attribute_name}» для категории «${categoryById[item.category]?.name || item.category}» и продолжи подбор без него.`
-      }))
-    });
+    return {
+      status: 'no_match',
+      message: `Каталог не содержит данных, чтобы подтвердить ${details.join(', ')}. Измените это требование, чтобы продолжить подбор.`
+    };
   }
-  if (missing.length) return { status: 'clarify', questions: missing };
 
   const options = findOptions(requirements, sourceCatalog);
   if (!options.length) {

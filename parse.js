@@ -95,6 +95,75 @@ function normalizeNumericEquality(input, categories) {
   };
 }
 
+function normalizeUnsupportedRequirements(input, categories) {
+  if (!input || typeof input !== 'object' || Array.isArray(input)) return input;
+
+  const categoryById = new Map(categories.map(category => [category.id, category]));
+  const unsupportedCategories = Array.isArray(input.unsupported_categories)
+    ? [...input.unsupported_categories]
+    : input.unsupported_categories;
+  const knownCategories = Array.isArray(input.categories)
+    ? input.categories.filter(id => categoryById.has(id))
+    : input.categories;
+  if (Array.isArray(input.categories) && Array.isArray(unsupportedCategories)) {
+    for (const id of input.categories) {
+      if (typeof id === 'string' && !categoryById.has(id) && !unsupportedCategories.includes(id)) {
+        unsupportedCategories.push(id);
+      }
+    }
+  }
+
+  let categoryBudgets = input.category_budgets;
+  let budgetRub = input.budget_rub;
+  if (Array.isArray(categoryBudgets)) {
+    const unsupportedBudgets = categoryBudgets.filter(item => item && !categoryById.has(item.category));
+    categoryBudgets = categoryBudgets.filter(item => !item || categoryById.has(item.category));
+    if (budgetRub === null && Array.isArray(knownCategories) && knownCategories.length === 0 &&
+        Array.isArray(unsupportedCategories) && unsupportedCategories.length === 1 &&
+        unsupportedBudgets.length === 1 && Number.isSafeInteger(unsupportedBudgets[0].budget_rub) &&
+        unsupportedBudgets[0].budget_rub >= 0) {
+      budgetRub = unsupportedBudgets[0].budget_rub;
+    }
+  }
+
+  const base = {
+    ...input,
+    categories: knownCategories,
+    unsupported_categories: unsupportedCategories,
+    category_budgets: categoryBudgets,
+    budget_rub: budgetRub
+  };
+  if (!Array.isArray(input.constraints) || !Array.isArray(input.unsupported_constraints)) return base;
+
+  const constraints = [];
+  const unsupportedConstraints = [...input.unsupported_constraints];
+  for (const constraint of input.constraints) {
+    const category = categoryById.get(constraint?.category);
+    if (!category && typeof constraint?.category === 'string') {
+      if (!unsupportedCategories.includes(constraint.category)) unsupportedCategories.push(constraint.category);
+      continue;
+    }
+    const attributes = category?.attributes || {};
+    if (category && typeof constraint?.attribute === 'string' &&
+        !Object.hasOwn(attributes, constraint.attribute)) {
+      unsupportedConstraints.push({
+        category: constraint.category,
+        attribute_name: constraint.attribute,
+        requested_value: `${constraint.operator}: ${String(constraint.value)}`
+      });
+    } else {
+      constraints.push(constraint);
+    }
+  }
+
+  return {
+    ...base,
+    unsupported_categories: unsupportedCategories,
+    constraints,
+    unsupported_constraints: unsupportedConstraints
+  };
+}
+
 function extractExplicitCategoryBudgets(messages, categories) {
   const lastUserMessage = [...messages].reverse().find(message => message.role === 'user' && typeof message.text === 'string')?.text;
   if (!lastUserMessage) return [];
@@ -279,7 +348,8 @@ async function parseConversation(messages, { cities, categories, baseUrl, model,
     throw new Error('Модель вернула некорректный JSON. Повторите запрос.');
   }
   const normalized = normalizeNumericEquality(parsed, categories);
-  return validateRequirements(normalizeExplicitCategoryBudgets(normalized, activeMessages, categories), cities, categories);
+  const supported = normalizeUnsupportedRequirements(normalized, categories);
+  return validateRequirements(normalizeExplicitCategoryBudgets(supported, activeMessages, categories), cities, categories);
 }
 
-module.exports = { ATTRIBUTE_OPERATORS, buildSchema, buildSystemPrompt, extractExplicitCategoryBudgets, normalizeExplicitCategoryBudgets, normalizeNumericEquality, parseConversation, validateRequirements };
+module.exports = { ATTRIBUTE_OPERATORS, buildSchema, buildSystemPrompt, extractExplicitCategoryBudgets, normalizeExplicitCategoryBudgets, normalizeNumericEquality, normalizeUnsupportedRequirements, parseConversation, validateRequirements };
